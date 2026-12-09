@@ -20,6 +20,10 @@ OPERATIONS = {
     "inspect-phrase":(phrases.inspect_phrase, TEAM),
     "drop-phrase":(phrases.remove_phrase, TEAM),
     "approve-phrase":(phrases.approve_phrase, ADMIN),
+    "propose-traditional-variant":(phrases.put_variant, TEAM),
+    "approve-traditional-variant":(phrases.approve_variant, ADMIN),
+    "rewrite-batch":(journeys.rewrite_batch, ALL),
+    "price-batch":(tickets.price_batch, TEAM),
     "rewrite-journey":(journeys.rewrite, ALL),
     "price-journey":(tickets.make_quote, ALL),
     "get-quote":(tickets.quote_status, TEAM),
@@ -27,9 +31,18 @@ OPERATIONS = {
     "release-group-seats":(tickets.release_hold, TEAM),
 }
 
+# Commands that never mutate state and so may run on a read-only snapshot and
+# must never be cached behind an idempotency key.
+READ_ONLY = frozenset({
+    "browse-catalogue","review-dictionary","dictionary-history","inspect-phrase","compare-dictionaries",
+    "rewrite-journey","get-quote","rewrite-batch",
+})
+
+# Commands whose effect must not be replayed from a stored reply.  Writes such as
+# price-journey still need a write transaction; they only opt out of reply caching.
 NO_REPLAY = frozenset({
     "browse-catalogue","review-dictionary","dictionary-history","inspect-phrase","compare-dictionaries",
-    "rewrite-journey","price-journey","get-quote",
+    "rewrite-journey","price-journey","get-quote","rewrite-batch",
 })
 
 worker_once = tickets.expire_quotes

@@ -155,3 +155,10 @@ def rewrite(conn, body, role=None):
         "reason":None if fares else ("fare_unavailable" if omitted else "unrecognized_fare_phrase"),
         "origin_zone":start["zone"],"intent":intent,"candidates":fares,"excluded_fares":omitted,"trace":trace,
     }
+
+
+def rewrite_batch(conn, body, role=None):
+    """Rewrite a page of register entries in one transaction without quote writes."""
+    from domain import batch
+
+    return batch.run(conn, body, rewrite)

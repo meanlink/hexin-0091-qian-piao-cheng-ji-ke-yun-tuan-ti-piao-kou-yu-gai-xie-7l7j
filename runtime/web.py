@@ -77,8 +77,13 @@ class Handler(BaseHTTPRequestHandler):
         LOG.info("%s %s", self.client_address[0], pattern % args)
 
 
+class ThreadedServer(ThreadingHTTPServer):
+    # A full register page can arrive at once; keep the accept backlog ahead of it.
+    request_queue_size = 512
+    daemon_threads = True
+
+
 def serve(host="0.0.0.0", port=None):
-    server = ThreadingHTTPServer((host, port or int(os.environ.get("PORT", "8000"))), Handler)
-    server.daemon_threads = True
+    server = ThreadedServer((host, port or int(os.environ.get("PORT", "8000"))), Handler)
     with server:
         server.serve_forever()

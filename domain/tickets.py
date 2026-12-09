@@ -1,5 +1,7 @@
 """Issue time-limited fare quotes and atomically claim group allotments."""
 from datetime import date, datetime, time as clock_time, timedelta, timezone
+from hashlib import sha256
+import json
 from secrets import token_hex
 import time
 
@@ -12,12 +14,30 @@ from domain.journeys import rewrite
 
 SERVICE_ZONE = timezone(timedelta(hours=8))
 
+# At most this many itineraries are quoted per fare, matching the single-request rule.
+QUOTES_PER_FARE = 3
+
 
 def now():
     return int(time.time())
 
 
-def make_quote(conn, body, role=None):
+def deterministic_quote_code(signature):
+    """Stable quote code for a retry, so a rerun never generates a duplicate quote."""
+    digest = sha256(canonical_json(signature).encode()).hexdigest()[:20].upper()
+    return "Q-" + digest
+
+
+def canonical_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def existing_quote(conn, code):
+    row = conn.execute("SELECT * FROM ticket_quotes WHERE quote_code=?", (code,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def make_quote(conn, body, role=None, code_fn=None):
     lookup = rewrite(conn,body)
     if lookup["state"] != "qualified":
         return lookup
@@ -39,7 +59,6 @@ def make_quote(conn, body, role=None):
         for itinerary in available:
             first,second = itinerary["first"],itinerary["second"]
             fees = lookup["passengers"] * fare["unit_fare_cents"]
-            key = "Q-" + token_hex(10).upper()
             signature = {
                 "bundle_code":fare["bundle_code"],"journey_day":day,"first_segment":first["segment_code"],
                 "final_segment":second["segment_code"] if second else None,
@@ -51,22 +70,38 @@ def make_quote(conn, body, role=None):
             deadline = min(current+480,int(departure.timestamp())+first["depart"]*60)
             if deadline <= current:
                 continue
-            conn.execute(
-                "INSERT INTO ticket_quotes(quote_code,edition,release_digest,bundle_code,fare_revision,journey_day,"
-                "seat_count,price_cents,first_segment,first_revision,final_segment,final_revision,final_service_day,"
-                "expires_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'offered')",
-                (key,lookup["edition"],lookup["release_digest"],fare["bundle_code"],fare["revision"],day,
-                 lookup["passengers"],fees,first["segment_code"],first["segment_revision"],
-                 signature["final_segment"],second["segment_revision"] if second else None,
-                 signature["final_service_day"],deadline),
-            )
+            # The quote identity carries the dictionary release, fare revision and
+            # party size, so distinct packages and editions never share a code while
+            # an identical retry still resolves to the same stored quote.
+            code_signature = {**signature,"edition":lookup["edition"],
+                              "release_digest":lookup["release_digest"],
+                              "fare_revision":fare["revision"],
+                              "seat_count":lookup["passengers"]}
+            key = code_fn(code_signature) if code_fn else "Q-" + token_hex(10).upper()
+            already = existing_quote(conn,key)
+            if already is None:
+                conn.execute(
+                    "INSERT INTO ticket_quotes(quote_code,edition,release_digest,bundle_code,fare_revision,"
+                    "journey_day,seat_count,price_cents,first_segment,first_revision,final_segment,"
+                    "final_revision,final_service_day,expires_at,status) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'offered')",
+                    (key,lookup["edition"],lookup["release_digest"],fare["bundle_code"],fare["revision"],day,
+                     lookup["passengers"],fees,first["segment_code"],first["segment_revision"],
+                     signature["final_segment"],second["segment_revision"] if second else None,
+                     signature["final_service_day"],deadline),
+                )
+                reused = False
+            else:
+                deadline = already["expires_at"]
+                fees = already["price_cents"]
+                reused = True
             quoted.append({
                 "quote_code":key,"bundle_code":fare["bundle_code"],"fare_revision":fare["revision"],
                 "destination_zone":terminal(conn,fare["end_terminal"],day)["zone"],"itinerary":itinerary,
-                "price_cents":fees,"expires_at":deadline,
+                "price_cents":fees,"expires_at":deadline,"reused":reused,
             })
             saved += 1
-            if saved == 3:
+            if saved == QUOTES_PER_FARE:
                 break
         if not saved:
             unavailable.append({"bundle_code":fare["bundle_code"],"reason":"allotment_unavailable"})
@@ -158,3 +193,18 @@ def expire_quotes(conn):
         "(SELECT quote_code FROM ticket_holds WHERE hold_until<=? AND freed_at IS NULL)",
         (current,),
     )
+
+
+def price_batch(conn, body, role=None):
+    """Quote a page of register entries, with deterministic codes for retries.
+
+    A record's quote code is derived from its quoted journey signature, so
+    reprocessing the same batch reuses the stored quote instead of generating a
+    duplicate.  Old quotes and their evidence remain untouched.
+    """
+    from domain import batch
+
+    def quote(conn, request):
+        return make_quote(conn, request, code_fn=deterministic_quote_code)
+
+    return batch.run(conn, body, quote)

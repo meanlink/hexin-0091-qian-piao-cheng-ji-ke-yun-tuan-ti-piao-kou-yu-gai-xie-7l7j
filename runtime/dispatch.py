@@ -36,9 +36,20 @@ def invoke(command, body, role, path=None, request_key=None):
     if request_key is not None and (not request_key.isascii() or not 1 <= len(request_key) <= 96):
         raise BusinessError("Invalid idempotency key", 400)
     # Authorization-sensitive reads must see the currently committed policy.
+    read_only = command in getattr(domain, "READ_ONLY", ())
+    # Writes may still opt out of reply caching; only true reads skip the write lock.
     if command in getattr(domain, "NO_REPLAY", ()):
         request_key = None
-    with storage.transaction(path) as conn:
+    if read_only:
+        # Run the read against a snapshot, then record the audit event in a short
+        # write transaction so concurrent reads do not serialize on the write lock.
+        with storage.transaction(path, write=False) as conn:
+            outcome = json.loads(canonical(handler(conn, body, role)))
+        storage.retry_write(path, lambda audit: audit.execute(
+            "INSERT INTO service_events(operation,role) VALUES(?,?)", (command, role)))
+        return outcome
+
+    def unit(conn):
         if request_key:
             old = conn.execute(
                 "SELECT request_digest,result FROM service_replies WHERE operation=? AND role=? AND request_key=?",
@@ -48,14 +59,16 @@ def invoke(command, body, role, path=None, request_key=None):
                 if old["request_digest"] != checksum:
                     raise BusinessError("Idempotency key was used with a different body")
                 return json.loads(old["result"])
-        outcome = json.loads(canonical(handler(conn, body, role)))
+        result = json.loads(canonical(handler(conn, body, role)))
         conn.execute("INSERT INTO service_events(operation,role) VALUES(?,?)", (command, role))
         if request_key:
             conn.execute(
                 "INSERT INTO service_replies VALUES(?,?,?,?,?)",
-                (command, role, request_key, checksum, canonical(outcome)),
+                (command, role, request_key, checksum, canonical(result)),
             )
-        return outcome
+        return result
+
+    return storage.retry_write(path, unit)
 
 
 def list_for(role):

@@ -1,9 +1,16 @@
 """Capture and review each call-centre phrase before publication."""
 from domain.catalogue import read_bundle, terminal
 from domain.fields import bad, choice, identifier, number, required, tokens
+from domain.variants import convert_traditional, is_traditional
 
 TARGETS = ("bundle","terminal","exclude","via")
-DIRECTION_MARKERS = {"from":"origin","to":"destination","从":"origin","到":"destination"}
+# Direction words are structural markers rather than reviewable dictionary phrases,
+# so both simplified and traditional shapes are recognized directly.
+DIRECTION_MARKERS = {
+    "from": "origin", "to": "destination",
+    "从": "origin", "從": "origin",
+    "到": "destination",
+}
 
 
 def normalize_phrase(display, locale):
@@ -124,3 +131,98 @@ def phrase_list(conn, edition):
 
 def inspect_phrase(conn, body, role=None):
     return phrase_row(conn,row_key(body))
+
+
+def variant_source(conn, body):
+    """Locate the approved simplified phrase a traditional variant is derived from."""
+    edition = identifier(body,"edition")
+    scope_value = body.get("scope")
+    scope = "*" if scope_value == "*" else identifier(body,"scope")
+    source_display = required(body,"phrase",maximum=90)
+    if is_traditional(source_display):
+        bad("Variant registration starts from the simplified source phrase","variant_source_script",409)
+    source_norm = normalize_phrase(source_display,"zh")
+    row = conn.execute(
+        "SELECT * FROM fare_phrases WHERE edition=? AND locale='zh' AND normalization=? AND terminal_scope=? "
+        "ORDER BY target_scope='bundle' DESC LIMIT 1",
+        (edition,source_norm,scope),
+    ).fetchone()
+    if row is None:
+        bad("No simplified phrase in this draft matches that scope and wording","variant_source_missing",404)
+    return row
+
+
+def variant_evidence(body, source):
+    supplied = body.get("evidence")
+    if supplied is None:
+        if not source["evidence"]:
+            bad("The source phrase carries no reusable call evidence","variant_evidence_missing")
+        return source["evidence"]
+    return required(body,"evidence",minimum=6)
+
+
+def put_variant(conn, body, role=None):
+    """Propose a traditional-Chinese twin of an approved simplified phrase.
+
+    The twin copies the source phrase's scope, target and fare revision, so both
+    wordings can only resolve to the same fare, terminal or marker.  Its evidence
+    reuses the reviewed call evidence and records the derived wording.
+    """
+    edition = identifier(body,"edition")
+    expected = number(body,"expected_edit",0,1000000)
+    draft(conn,edition,expected)
+    source = variant_source(conn,body)
+    if not source["approved"]:
+        bad("The simplified source phrase must be reviewed first","variant_source_unreviewed",409)
+    try:
+        traditional_display = convert_traditional(source["display_text"])
+    except ValueError as error:
+        bad(str(error),"variant_unavailable",409)
+    evidence = variant_evidence(body,source)
+    key = (edition,"zh",normalize_phrase(traditional_display,"zh"),source["terminal_scope"],
+           source["target_scope"],source["target_code"])
+    revision = source["target_revision"]
+    check_target(conn,source["terminal_scope"],source["target_scope"],source["target_code"],revision)
+    conn.execute(
+        "INSERT INTO fare_phrases VALUES(?,?,?,?,?,?,?,?,?,0) ON CONFLICT(edition,locale,normalization,"
+        "terminal_scope,target_scope,target_code) DO UPDATE SET target_revision=excluded.target_revision, "
+        "display_text=excluded.display_text,evidence=excluded.evidence,approved=0",
+        (*key[:4],traditional_display,*key[4:],revision,evidence),
+    )
+    return {
+        "edit_revision":touched(conn,edition),
+        "phrase":phrase_row(conn,key),
+        "source_normalization":source["normalization"],
+        "derivation":"curated_simplified_to_traditional",
+    }
+
+
+def approve_variant(conn, body, role=None):
+    """Review a proposed traditional variant against its simplified source."""
+    edition = identifier(body,"edition")
+    expected = number(body,"expected_edit",0,1000000)
+    draft(conn,edition,expected)
+    source = variant_source(conn,body)
+    try:
+        traditional_display = convert_traditional(source["display_text"])
+    except ValueError as error:
+        bad(str(error),"variant_unavailable",409)
+    key = (edition,"zh",normalize_phrase(traditional_display,"zh"),source["terminal_scope"],
+           source["target_scope"],source["target_code"])
+    row = phrase_row(conn,key)
+    supplied = body.get("evidence")
+    if supplied is not None and required(body,"evidence",minimum=6) != row["evidence"]:
+        bad("Evidence changed after review began","evidence_changed",409)
+    if not source["approved"]:
+        bad("The simplified source phrase is no longer reviewed","variant_source_unreviewed",409)
+    check_target(conn,row["terminal_scope"],row["target_scope"],row["target_code"],row["target_revision"])
+    conn.execute(
+        "UPDATE fare_phrases SET approved=1 WHERE edition=? AND locale=? AND normalization=? "
+        "AND terminal_scope=? AND target_scope=? AND target_code=?", key,
+    )
+    return {
+        "edit_revision":touched(conn,edition),
+        "phrase":phrase_row(conn,key),
+        "source_normalization":source["normalization"],
+        "derivation":"curated_simplified_to_traditional",
+    }

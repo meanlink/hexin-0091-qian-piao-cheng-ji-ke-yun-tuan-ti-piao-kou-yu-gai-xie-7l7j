@@ -3,11 +3,23 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
+import threading
+import time
 
 from runtime.errors import BusinessError
 
 BASE = Path(__file__).resolve().parents[1]
 DOMAIN = BASE / "domain"
+
+# SQLite permits a single writer.  A process-wide write lock makes write
+# transactions queue in an orderly, fair way instead of racing for the WAL lock
+# and surfacing SQLITE_BUSY to the caller.  Read transactions stay concurrent.
+_WRITE_LOCK = threading.RLock()
+
+# Schema migrations run once per database file; later connections must not reopen
+# an unscoped write transaction on every request.
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS = set()
 
 
 def location():
@@ -63,8 +75,18 @@ def connect(path=None):
     try:
         conn.execute("PRAGMA busy_timeout=8000")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
-        initialize(conn)
+        # WAL is a persistent database property; re-asserting it on every connection
+        # contends for a checkpoint lock, so only switch modes when not already in WAL.
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        # Migrations are applied once per file; skipping them on later connections
+        # avoids an extra write lock on every request.
+        if str(path) == ":memory:" or str(path.resolve()) not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                key = str(path) if str(path) == ":memory:" else str(path.resolve())
+                if key not in _INITIALIZED_DBS:
+                    initialize(conn)
+                    _INITIALIZED_DBS.add(key)
     except BaseException:
         conn.close()
         raise
@@ -74,6 +96,10 @@ def connect(path=None):
 @contextmanager
 def transaction(path=None, *, write=True):
     conn = connect(path)
+    if write:
+        # One writer at a time process-wide; the lock is held across the whole
+        # transaction so concurrent writers queue deterministically without errors.
+        _WRITE_LOCK.acquire()
     try:
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield conn
@@ -86,3 +112,25 @@ def transaction(path=None, *, write=True):
         raise
     finally:
         conn.close()
+        if write:
+            _WRITE_LOCK.release()
+
+
+def retry_write(path, work, attempts=6):
+    """Run ``work(conn)`` inside a write transaction, retrying on a transient lock.
+
+    A WAL checkpoint can report SQLITE_BUSY even on an otherwise idle connection.
+    Re-running the whole unit with backoff turns that into orderly queueing instead
+    of surfacing a 500.  The callback must be safe to run more than once.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            with transaction(path, write=True) as conn:
+                return work(conn)
+        except sqlite3.OperationalError as error:
+            last_error = error
+            if "locked" not in str(error).lower() or attempt == attempts - 1:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    raise last_error
